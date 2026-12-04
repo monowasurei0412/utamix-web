@@ -229,11 +229,13 @@
   }
 
   // ---------- 音程解析 (YIN + Viterbi) ----------
+  const SUBH = 0.5; let VQON = true; // v4.18 低音・ハスキー対策(古い作業ファイルではオフ = 以前と同じ解析)
+  function setVQ(b) { VQON = !!b; } // v4.18: 65 → 42Hz（低い男性の声・ベース音域）。解析の窓 46ms に 2 周期ほど入る下限
   function trackPitch(mono, progress) {
     const fs = SR / 2, hop = HOP / 2, W = 1024, N = 2048, K = 5;
-    const tauMin = Math.floor(fs / 1000), tauMax = Math.ceil(fs / 65);
+    const F0MIN = VQON ? 42 : 65, tauMin = Math.floor(fs / 1000), tauMax = Math.ceil(fs / F0MIN); // v4.18 低い男性の声(65Hz より下・42Hz まで)も測る
     const PADF = W / 2 + 64;
-    const mh = Float32Array.from(mono); { const hc = biquad('hp', 60, 0.707); filt(mh, hc); } // v4.0: 解析用だけ。ブーン音・低い振動で音程を取り違えないように
+    const mh = Float32Array.from(mono); { const hc = biquad('hp', F0MIN * 0.8, 0.707); filt(mh, hc); } // v4.0: 解析用だけ。ブーン音・低い振動で音程を取り違えないように
     const xd = decimate(mh, 2);
     const nF = Math.floor(xd.length / hop) + 1;
     const x = new Float64Array(PADF + nF * hop + W + tauMax + 8);
@@ -260,7 +262,11 @@
           if (v < 0.6 && v < d[t - 1] && v <= d[t + 1]) {
             const a = d[t - 1], c = d[t + 1], den = a - 2 * v + c;
             const off = den > 1e-12 ? 0.5 * (a - c) / den : 0;
-            const tau = t + off, cv = v - 0.25 * (a - c) * off + 0.04 * Math.log2(tau / tauMin);
+            const tau = t + off; let cv = v - 0.25 * (a - c) * off + 0.04 * Math.log2(tau / tauMin);
+            if (VQON) { // v4.18 二重の周期の取り違えを防ぐ: ガラガラ声・二重の声は 1 周期おきに形が少し変わるので「2 周期分」の方がよく似てしまう(1オクターブ下と誤解)。
+              // 半分の長さでも十分似ていれば(ふつうの声では半分の所はまったく似ない: 1.3 以上)、半分の方を本命にする
+              if (tau > fs / 260) { const hi = Math.round(tau / 2); if (hi - 1 >= tauMin) { const v2 = Math.min(d[hi - 1], d[hi], d[hi + 1]); if (v2 < SUBH) cv += 0.3 * (1 - v2 / SUBH); } } // 低い候補(260Hz 未満)だけ: 高い声は 2 倍音が強いと半分でもよく似ることがある(測って確認)ため
+              if (tau < fs / 70 && v < SUBH) { const di = Math.round(tau * 2); if (di + 1 <= tauMax + 1) { const v3 = Math.min(d[di - 1], d[di], d[di + 1]); if (v3 < v) cv = Math.min(cv, 0.5 * (v + v3) + 0.04 * Math.log2(tau / tauMin)); } } } // こちらが本当の周期: 2 周期分の似かたを分けてもらう(息・ゆらぎで「声ではない」とされないように)
             if (cn < K) { cTau[k * K + cn] = tau; cCost[k * K + cn] = cv; cn++; }
             else {
               let w = 0;
@@ -355,7 +361,40 @@
     const amp = new Float32Array(Math.floor(lpx.length / 256));
     for (let i = 0; i < amp.length; i++) { let e = 0; for (let j = i * 256; j < i * 256 + 256; j++) e += lpx[j] * lpx[j]; amp[i] = Math.sqrt(e / 256); }
     const conf = pitchConf(xd, fs, hop, f0, ap, comp);
-    return { f0, amp, ap, conf, hopSec: HOP_SEC };
+    const vq = VQON ? voiceClass(f0, ap, comp, conf, rms, gate, xd, fs, hop) : null;
+    return { f0, amp, ap, conf, hopSec: HOP_SEC, rough: vq && vq.cls, vq: vq && vq.sum, pc: vq && vq.pc };
+  }
+  // v4.18 ハスキーボイス保護: 1フレーム(約10ms)ごとの声の状態
+  //   0 安定 / 1 やや不規則 / 2 強い不規則 / 3 息の多い声 / 4 エッジボイス / 5 子音・無声 / 6 判別が難しい
+  //   使う値: 周期性の低さ ap(YIN の最小値。HNR の目安)、候補の競合 comp、信頼度 conf、となりのフレームとの音程の差(ジッターの目安。声がしっかり続く所だけ)
+  const VC_SCALE = [1, 0.75, 0.35, 0.6, 0, 0, 0]; // 補正の強さ(エッジ・子音・判別困難は補正しない)
+  // 1周期ごとの似かた(となり合う周期の相関の平均, 0〜1)。きれいな声 0.95 以上・ガラガラ声/息の多い声は下がる(HNR = 10log10(r/(1-r)) の目安)
+  function periodCorr(xd, fs, c, f) {
+    const T = fs / f, Ti = Math.round(T); let s = 0, n = 0;
+    for (let p = -2; p < 2; p++) { const a0 = Math.round(c + p * T); if (a0 < 0 || a0 + 2 * Ti + 2 >= xd.length) continue;
+      let best = -1; for (const dl of [-1, 0, 1]) { let xy = 0, xx = 0, yy = 0; for (let i = 0; i < Ti; i++) { const u = xd[a0 + i], v = xd[a0 + Ti + dl + i]; xy += u * v; xx += u * u; yy += v * v; } const r = xx > 0 && yy > 0 ? xy / Math.sqrt(xx * yy) : 0; if (r > best) best = r; }
+      s += best; n++; }
+    return n ? s / n : 0;
+  }
+  function voiceClass(f0, ap, comp, conf, rms, gate, xd, fs, hop) {
+    const nF = f0.length, cls = new Uint8Array(nF), cnt = new Float64Array(7), pc = new Float32Array(nF);
+    for (let k = 0; k < nF; k++) {
+      if (!(f0[k] > 0)) { cls[k] = 5; if (rms[k] >= gate) cnt[5]++; continue; }
+      pc[k] = periodCorr(xd, fs, k * hop, f0[k]);
+      let jit = 0, n = 0; // ±2フレームの中央値からのずれ(セント)。前後も声のときだけ
+      const w = []; for (let j = k - 2; j <= k + 2; j++) if (j >= 0 && j < nF && f0[j] > 0) w.push(f0[j]);
+      if (w.length >= 4) { w.sort((a, b) => a - b); jit = Math.abs(1200 * Math.log2(f0[k] / w[w.length >> 1])); n = 1; }
+      const a = ap[k], c = conf ? conf[k] : 1, cp = comp[k];
+      const r = pc[k]; let q = 0; // しきい値は合成した声で測って決めた(きれいな声は 10% 点でも 0.97 以上・ガラガラ声は中央 0.92)
+      if (cp < 0.15 && c < 0.35) q = 6;
+      else if (f0[k] < 75 && (r < 0.95 || (n && jit > 40))) q = 4;
+      else if (r < 0.92 || (n && jit > 40)) q = 2;
+      else if (r < 0.97 && a > 0.18 && (!n || jit < 30)) q = 3;
+      else if (r < 0.97 || (n && jit > 15)) q = 1;
+      cls[k] = q; cnt[q]++;
+    }
+    const tot = cnt.reduce((x, y) => x + y, 0) || 1;
+    return { cls, pc, sum: Array.from(cnt, v => Math.round(v / tot * 1000) / 10) };
   }
   // v4.0 音程の信頼度(0〜1): 周期性 × 候補の競合 × 時間の連続性 × 倍音の整合
   //   倍音の整合: 選んだ f0 の整数倍に音が集まっているか(雑音・息)、奇数倍音だけ極端に弱くないか(本当は倍の高さ)、
@@ -755,6 +794,11 @@
     if (!hard && nat > 0 && opts.ap) { // 息っぽい・音程がはっきりしない所は補正しない(息の音が周期的になって「ジー」「ロボット」っぽくなるのを防ぐ)
       const ap = opts.ap, w = new Float32Array(nF); for (let k = 0; k < nF; k++) w[k] = Math.max(0, Math.min(1, (0.42 - (ap[k] == null ? 0 : ap[k])) / 0.22));
       for (let k = 0; k < nF; k++) { if (!(midi[k] === midi[k])) continue; let s2 = 0, c2 = 0; for (let j = Math.max(0, k - 3); j <= Math.min(nF - 1, k + 3); j++) { s2 += w[j]; c2++; } shift[k] *= nat * (s2 / c2) + (1 - nat); }
+    }
+    if (!hard && opts.rough) { // v4.18 ハスキーボイス保護: 不規則な所は弱く、エッジボイス・判別が難しい所は補正しない(前後 30ms でなめらかに)
+      const R = opts.rough, nat2 = nat > 0 && opts.ap, sc = new Float32Array(nF);
+      for (let k = 0; k < nF; k++) { const q = R[k] == null ? 0 : R[k]; sc[k] = q === 3 && nat2 ? 1 : VC_SCALE[q]; } // 息の多い声は、自然モードでは上の(息っぽさの)処理にまかせる(二重に弱めない)
+      for (let k = 0; k < nF; k++) { if (!(midi[k] === midi[k])) continue; let s2 = 0, c2 = 0; for (let j = Math.max(0, k - 3); j <= Math.min(nF - 1, k + 3); j++) { if (R[j] === 5) continue; s2 += sc[j]; c2++; } shift[k] *= c2 ? s2 / c2 : 1; }
     }
     if (!hard && opts.pen) applyPen(opts.pen, midi, shift, slowA);
     // 正直な目安: ノートののばしている所(30〜85%)の平均の高さと、合わせる音との差(補正前/後)
@@ -2349,7 +2393,7 @@
     return { metal: [metal(raw, f0raw), metal(out, f0o)], buzz: [buzz(raw, f0raw), buzz(out, f0o)], jumps: [jumps(f0raw), jumps(f0o)], steps: [steps(raw), steps(out)], clip };
   }
 
-  const DSP = { recordingCheck, qualityGuard, phraseLevel, voiceStability, pitchConf, harmonyPlan, vocalDynEq, deessMulti, declick, depop, tameResonance, lagByMelody, alignByHarmony, alignRef, alignToRef, pitchShiftMusic, breathCtl, SR, HOP, HOP_SEC, ENV_DT, NOTE_NAMES, FFT, biquad, filt, detectKey, keyName, trackPitch, planCorrection, psola, processVocal, reverb, loudness, limiter, mix,
+  const DSP = { setVQ, voiceClass, recordingCheck, qualityGuard, phraseLevel, voiceStability, pitchConf, harmonyPlan, vocalDynEq, deessMulti, declick, depop, tameResonance, lagByMelody, alignByHarmony, alignRef, alignToRef, pitchShiftMusic, breathCtl, SR, HOP, HOP_SEC, ENV_DT, NOTE_NAMES, FFT, biquad, filt, detectKey, keyName, trackPitch, planCorrection, psola, processVocal, reverb, loudness, limiter, mix,
     onsetEnv, beatGrid, beatTimes, gridDelta, alignRef, spectralVoice, toOutFrames, vocalOnsets, autoOffset, planTiming, prepVocal, denoise, detectHum, toneProfile, harmNote, harmonyPlan, robotShift, vocalProfile, origAnalyze, harmFromNotes, mergeHarm, arrangeVoices, aiHarmonyPlan, noteChroma };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = DSP;
@@ -2368,7 +2412,7 @@
       const m = ev.data;
       try {
         if (m.cmd === 'inst') {
-          for (const id in st.tr) st.tr[id].tuneKey = '';
+          for (const id in st.tr) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
           const mono = new Float32Array(m.L.length);
           for (let i = 0; i < mono.length; i++) mono[i] = 0.5 * (m.L[i] + m.R[i]);
           st.key = detectKey(mono, prog('キーを調べています', 0, 0.4));
@@ -2376,10 +2420,12 @@
           st.grid = st.gridAuto = beatGrid(st.env);
           st.lufsInst = loudness(m.L, m.R); st.instMono = mono; st.instLR = [m.L, m.R]; // v4.6 原曲解析(引き算)のためにステレオも持つ
           root.postMessage({ type: 'key', key: st.key, name: keyName(st.key.tonic, st.key.minor), bpm: st.grid.bpm, lufsInst: st.lufsInst, beats: beatTimes(st.grid, m.L.length / SR) });
+        } else if (m.cmd === 'vq') { // v4.18 低音・ハスキーボイス保護のオン/オフ(このあと画面側が声を調べ直す)
+          setVQ(m.on);
         } else if (m.cmd === 'beats') { // 手で直したテンポ(拍の位置)をリズム補正にも使う
           if (!st.gridAuto) return;
           st.grid = m.beats && m.beats.length > 4 ? gridFromBeats(m.beats, st.gridAuto) : st.gridAuto;
-          for (const id in st.tr) st.tr[id].tuneKey = '';
+          for (const id in st.tr) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
         } else if (m.cmd === 'score') { // テイクの良さ: 音程のズレ(セント)と声の入っている割合
           const tp = trackPitch(m.x), pl = st.key ? planCorrection(tp.f0, st.key, { strength: 1, mode: 'scale', tonic: null, offsetSec: m.offsetSec, amp: tp.amp }) : null;
           let v = 0; for (const f of tp.f0) if (f > 0) v++;
@@ -2391,19 +2437,20 @@
           const t = T(m.id);
           if (m.clean !== undefined) { t.vocalClean = m.clean || null; t.cleanVer = (t.cleanVer || 0) + 1; }
           if (m.conf !== undefined) { t.mlConf = m.conf || null; t.mlVer = (t.mlVer || 0) + 1; }
-          for (const id in st.tr) if (st.tr[id].src === m.id) st.tr[id].tuneKey = '';
-          t.tuneKey = ''; root.postMessage({ type: 'aiSet', id: m.id });
+          for (const id in st.tr) if (st.tr[id].src === m.id) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
+          t.tuneKey = ''; st.vgen = (st.vgen || 0) + 1; root.postMessage({ type: 'aiSet', id: m.id });
         } else if (m.cmd === 'guard') { // v4.2 AI MIX の品質チェック: 元の声と、補正・前処理のあとの声をくらべる
           const t = T(m.id), srcT = T(t.src || m.id);
           root.postMessage({ type: 'guard', id: m.id, seq: m.seq, r: t.tuned && srcT.vocal ? qualityGuard(srcT.vocal, t.tuned, srcT.pitch.f0) : null });
         } else if (m.cmd === 'vocal') {
           const t = T(m.id);
-          t.vocal = m.x; t.tuneKey = ''; t.vocalClean = null; t.mlConf = null; // v4.2: 声が変わったら、AIの結果は使わない(もう一度診断する)
-          for (const id in st.tr) if (st.tr[id].src === m.id) st.tr[id].tuneKey = '';
+          t.vocal = m.x; t.tuneKey = ''; st.vgen = (st.vgen || 0) + 1; t.vocalClean = null; t.mlConf = null; // v4.2: 声が変わったら、AIの結果は使わない(もう一度診断する)
+          for (const id in st.tr) if (st.tr[id].src === m.id) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
           t.pitch = trackPitch(m.x, prog('歌声の音程を調べています', 0, 1)); t.pitch.stab = voiceStability(m.x, t.pitch.f0);
           let v = 0; for (let i = 0; i < t.pitch.f0.length; i++) if (t.pitch.f0[i] > 0) v++;
           let rc = null; try { rc = recordingCheck(m.x, t.pitch.f0); } catch (e) { rc = null; }
-          root.postMessage({ type: 'pitch', id: m.id, seq: m.seq, voicedSec: v * HOP_SEC, lufsRaw: loudness(m.x), pv: pview(t), rec: rc });
+          let f0lo = 0, f0med = 0; { const vv = []; for (let i = 0; i < t.pitch.f0.length; i++) if (t.pitch.f0[i] > 0 && (!t.pitch.rough || t.pitch.rough[i] < 4)) vv.push(t.pitch.f0[i]); if (vv.length > 50) { vv.sort((a, b) => a - b); f0lo = vv[Math.floor(vv.length * 0.03)]; f0med = vv[vv.length >> 1]; } } // v4.18 この声のいちばん低い音(3%点)
+          root.postMessage({ type: 'pitch', id: m.id, seq: m.seq, f0lo, f0med, vq: t.pitch.vq || null, voicedSec: v * HOP_SEC, lufsRaw: loudness(m.x), pv: pview(t), rec: rc });
         } else if (m.cmd === 'notes') { // ノート編集画面用: 歌をノートに分けた結果
           const t = st.tr[m.id];
           if (t && t.pitch) {
@@ -2421,14 +2468,14 @@
           for (const r of vocalOnsets(tp.f0, pc.target, tp.amp)) for (const t of r.on) ons.push(t);
           let v = 0; for (const f of tp.f0) if (f > 0) v++;
           st.ref = { notes, onsets: Float32Array.from(ons) }; st.refVer = (st.refVer || 0) + 1;
-          for (const id in st.tr) st.tr[id].tuneKey = '';
+          for (const id in st.tr) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
           st.refBase = { notes: Float32Array.from(notes), onsets: Float32Array.from(ons) }; st.refAdj = { sec: 0, st: 0 }; st.refByVocal = !!m.noAlign;
           root.postMessage({ type: 'ref', mode, ratio, lagSec: lag / SR, keyShift, voicedSec: v * HOP_SEC, notes, x: m.wantAudio ? x : null });
         } else if (m.cmd === 'refMidi') { // ガイドメロディ(MIDI)をお手本として使う: 曲の頭 = MIDI の頭
           const nF = Math.ceil((m.dur || 1) / HOP_SEC) + 2, notes = new Float32Array(nF).fill(NaN), ons = [];
           for (const nt of m.notes) { const a = Math.max(0, Math.round(nt.t0 / HOP_SEC)), b = Math.min(nF, Math.round(nt.t1 / HOP_SEC)); for (let k = a; k < b; k++) notes[k] = nt.p; ons.push(nt.t0); }
           st.ref = { notes, onsets: Float32Array.from(ons) }; st.refVer = (st.refVer || 0) + 1;
-          for (const id in st.tr) st.tr[id].tuneKey = '';
+          for (const id in st.tr) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
           st.refBase = { notes: Float32Array.from(notes), onsets: Float32Array.from(ons) }; st.refAdj = { sec: 0, st: 0 }; st.refByVocal = false;
           let v = 0; for (const x of notes) if (x === x) v++;
           root.postMessage({ type: 'ref', mode: 'midi', ratio: null, lagSec: 0, keyShift: 0, voicedSec: v * HOP_SEC, notes, x: null });
@@ -2438,10 +2485,10 @@
           const d = Math.round((m.sec || 0) / HOP_SEC), b = st.refBase, n = new Float32Array(b.notes.length).fill(NaN);
           for (let k = 0; k < n.length; k++) { const j = k - d; if (j >= 0 && j < b.notes.length) n[k] = b.notes[j] + (m.st || 0); }
           st.ref = { notes: n, onsets: Float32Array.from(b.onsets, t => t + d * HOP_SEC) }; st.refVer = (st.refVer || 0) + 1;
-          for (const id in st.tr) st.tr[id].tuneKey = '';
+          for (const id in st.tr) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
           root.postMessage({ type: 'refNudged', notes: n });
         } else if (m.cmd === 'refClear') {
-          st.ref = null; st.refVer = (st.refVer || 0) + 1; for (const id in st.tr) st.tr[id].tuneKey = '';
+          st.ref = null; st.refVer = (st.refVer || 0) + 1; for (const id in st.tr) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
         } else if (m.cmd === 'pview') {
           const t = st.tr[m.id]; if (t && t.pitch) root.postMessage({ type: 'pview', id: m.id, pv: pview(t) });
         } else if (m.cmd === 'drop') {
@@ -2487,15 +2534,28 @@
             }
           }
           const ctxT = (o.ctxIds || []).map(id => st.tr[id]).filter(x => x && x.ctxNotes);
-          const ctxSig = ctxT.map(x => x.tuneKey.length + ':' + x.ctxNotes.length + ':' + (x.ctxNotes[0] ? x.ctxNotes[0].n : '')).join(',');
+          const ctxSig = ctxT.map(x => { // v4.16 ほかのパートの「音と出だし」の中身で見る(声の質感だけ変わったときは、ハモリを作り直さない)
+            let h = 0; const ad = v2 => { h = (Math.imul(h, 31) + Math.round(v2 * 100)) | 0; };
+            for (const nt of x.ctxNotes) { ad(nt.n); ad(nt.t0); ad(nt.t1); } if (x.onsOut) for (const q of x.onsOut) ad(q);
+            return x.ctxNotes.length + ':' + h; }).join(',');
           const tk = [o.aiClean && srcT.vocalClean ? 'aic' + srcT.cleanVer : '', o.aiGuard && srcT.mlConf ? 'aig' + srcT.mlVer : '', m.src, o.strength, ctxSig, JSON.stringify(o.harmSet || []), o.kind, o.mode, o.tonic, o.rhythm, o.offsetSec, o.harm, v.pitchSt, v.formant, v.robot, v.kero, v.vib, v.whisper, v.vocoder, JSON.stringify(o.edits || []), JSON.stringify(o.noteDt || []), JSON.stringify(o.cuts || []), JSON.stringify(o.joins || []), JSON.stringify(o.pen || null), o.useRef && st.ref ? st.refVer : 0, o.hForm ? 1 : 0, o.hTake ? 1 : 0, o.pitchMode || '', o.suit === false ? 0 : 1, o.markGuard === false ? 0 : 1, o.drift || 0, o.speed, o.natural || 0, o.natFl, o.deadzone || 0, o.ambW || 0, o.shortW || 0, o.splitTh, o.autoNotes || 0, o.refShift || 0, JSON.stringify(o.ai || null), JSON.stringify(o.vpSoft || null)].join('|');
+          // v4.16 前に作った声をおぼえておく: ボイスチェンジを前に試したものへ戻すときは、作り直さずにすぐ返す
+          const pk = JSON.stringify([o.denoise, o.gate, o.deess, o.reso || 0, o.dyneq || 0, o.phrase || 0, o.breath || 0]);
+          const VC = st.vcache || (st.vcache = new Map()), vck = m.id + '@' + tk + '#' + pk, hit = VC.get(vck);
+          if (hit && hit.gen === (st.vgen || 0) && hit.vocal === srcT.vocal && hit.pitch === srcT.pitch && hit.clean === srcT.vocalClean && hit.key === st.key && hit.grid === st.grid) {
+            VC.delete(vck); VC.set(vck, hit); // 最近使った順
+            Object.assign(t, hit.st); t.tuneKey = tk;
+            const y = Float32Array.from(hit.msg.voc);
+            root.postMessage(Object.assign({}, hit.msg, { voc: y, cached: true }), [y.buffer]);
+            return;
+          }
           if (tk !== t.tuneKey) {
             let f0 = srcT.pitch.f0;
             // v4.2 AI MIX(選んだときだけ): AIの音程検出が「声ではない」と強く判断したフレーム(息・語尾のかすれ)は、音程を動かさない
             if (o.aiGuard && srcT.mlConf && o.kind !== 'auto') { f0 = Float32Array.from(f0); let n = 0; for (let k = 0; k < f0.length; k++) if (f0[k] > 0 && srcT.mlConf[k] < 0.3) { f0[k] = 0; n++; } t.aiGuarded = n; } else t.aiGuarded = 0;
             const vIn = o.aiClean && srcT.vocalClean && srcT.vocalClean.length === srcT.vocal.length ? srcT.vocalClean : srcT.vocal; // v4.2 AIノイズ除去を使うときは、AIで整えた声から作る
             const against = o.kind === 'harm' && ctxT.length ? [].concat(...ctxT.map(x => x.ctxNotes)) : null;
-            t.plan = planCorrection(f0, st.key, { strength: o.strength, mode: o.mode, tonic: o.tonic, offsetSec: o.offsetSec, hard: !!v.kero, edits: o.edits, pen: o.pen, ap: o.kind === 'auto' ? null : (srcT.pitch && srcT.pitch.ap) || null, conf: o.kind === 'auto' || v.kero || o.suit === false ? null : srcT.pitch.conf || null, stab: o.kind === 'auto' || v.kero || o.suit === false ? null : srcT.pitch.stab || null, safeNat: o.pitchMode === 'natural' && o.suit !== false, cuts: o.cuts, joins: o.joins, drift: o.drift || 0, speed: o.speed, natural: o.natural || 0, natFl: o.natFl, deadzone: o.deadzone || 0, ambW: o.ambW || 0, shortW: o.shortW || 0, splitTh: o.splitTh == null ? 0.7 : o.splitTh, autoNotes: o.kind === 'auto' ? 0 : o.autoNotes || 0, refShift: o.refShift || 0, ref: o.useRef && o.kind !== 'harm' ? st.ref : null, amp: srcT.pitch.amp, against });
+            t.plan = planCorrection(f0, st.key, { strength: o.strength, mode: o.mode, tonic: o.tonic, offsetSec: o.offsetSec, hard: !!v.kero, edits: o.edits, pen: o.pen, rough: o.kind === 'auto' || v.kero ? null : (srcT.pitch && srcT.pitch.rough) || null, ap: o.kind === 'auto' ? null : (srcT.pitch && srcT.pitch.ap) || null, conf: o.kind === 'auto' || v.kero || o.suit === false ? null : srcT.pitch.conf || null, stab: o.kind === 'auto' || v.kero || o.suit === false ? null : srcT.pitch.stab || null, safeNat: o.pitchMode === 'natural' && o.suit !== false, cuts: o.cuts, joins: o.joins, drift: o.drift || 0, speed: o.speed, natural: o.natural || 0, natFl: o.natFl, deadzone: o.deadzone || 0, ambW: o.ambW || 0, shortW: o.shortW || 0, splitTh: o.splitTh == null ? 0.7 : o.splitTh, autoNotes: o.kind === 'auto' ? 0 : o.autoNotes || 0, refShift: o.refShift || 0, ref: o.useRef && o.kind !== 'harm' ? st.ref : null, amp: srcT.pitch.amp, against });
             // ハモリ(録音)は、メインの歌い出しにそろえる(声が重なったときにバラバラに聞こえない)
             const mainOn = o.kind === 'harm' ? [].concat(...ctxT.filter(x => x.isMain && x.onsOut).map(x => x.onsOut)).sort((p2, q2) => p2 - q2) : null;
             t.timing = planTiming(f0, t.plan.target, st.grid, { strength: o.rhythm, offsetSec: o.offsetSec, amp: srcT.pitch.amp, noteDt: o.noteDt, refOnsets: mainOn && mainOn.length >= 8 ? mainOn : (o.useRef && st.ref ? st.ref.onsets : null), refWin: mainOn && mainOn.length >= 8 ? 0.12 : null, refMap: !(mainOn && mainOn.length >= 8) && o.useRef && st.ref ? t.plan.refMap : null, refNotes: o.useRef && st.ref ? st.ref.notes : null, segStarts: t.plan.notes.map(n => n.k0) });
@@ -2533,6 +2593,14 @@
               }
               y = spectralVoice(y, { beta, f0: f0o, whisper: v.whisper || 0, notes, vocAmt: v.vocoder ? 0.92 : 0 }, prog('声を変えています', 0.45, 0.4));
             }
+            if (o.kind === 'auto' && VQON && srcT.pitch && srcT.pitch.rough && t.timing && t.timing.tOut) { // v4.18 ハモリ: 元の声がエッジボイス・強く不規則・判別が難しい所は、ハモリを控える(作り物っぽい音を出さない)
+              const R = srcT.pitch.rough, tO = t.timing.tOut, G = [1, 1, 0.55, 0.85, 0.15, 1, 0.35], nF2 = Math.min(R.length, tO.length); let low = 0, vc = 0;
+              const g = new Float32Array(nF2); for (let k = 0; k < nF2; k++) { g[k] = G[R[k]] == null ? 1 : G[R[k]]; if (R[k] !== 5) { vc++; if (g[k] < 0.6) low++; } }
+              const g2 = Float32Array.from(g); for (let k = 0; k < nF2; k++) { let m2 = 1; for (let j = Math.max(0, k - 5); j <= Math.min(nF2 - 1, k + 5); j++) m2 = Math.min(m2, g[j]); g2[k] = m2; } // 短い所でゆれないよう、弱い方に広げてから
+              for (let k = 1; k + 1 < nF2; k++) g[k] = 0.25 * g2[k - 1] + 0.5 * g2[k] + 0.25 * g2[k + 1];
+              if (low > 0) { y = y === vIn ? Float32Array.from(y) : y; let k = 0; for (let i = 0; i < y.length; i++) { const ts = i / SR; while (k + 1 < nF2 && tO[k + 1] <= ts) k++; const u = k + 1 < nF2 && tO[k + 1] > tO[k] ? Math.min(1, Math.max(0, (ts - tO[k]) / (tO[k + 1] - tO[k]))) : 0; y[i] *= g[k] + (g[Math.min(nF2 - 1, k + 1)] - g[k]) * u; } }
+              t.vqHarm = vc ? low / vc : 0;
+            }
             if (o.edits && o.edits.some(e => e.gain)) { // ノートごとの音量
               y = y === vIn ? Float32Array.from(y) : y; const tO = t.timing.tOut, R = Math.round(0.015 * SR);
               for (const e of o.edits) { if (!e.gain) continue; const sg = t.plan.notes.find(n => e.k >= n.k0 && e.k < n.k1); if (!sg) continue;
@@ -2559,9 +2627,15 @@
           }
           const p = t.plan, tm = t.timing;
           if (t.harmQ) pv.info.harmQ = t.harmQ; if (t.aiStat) pv.info.aiHarm = t.aiStat;
-          root.postMessage({ type: 'done', id: m.id, voc: y, noise: pv.info, tone: toneProfile(y),
+          const msg = { type: 'done', id: m.id, voc: y, noise: pv.info, tone: toneProfile(y),
             plan: { shift: t.shiftUsed, target: t.hTarget || p.target, midi: p.midi, tOut: tm.tOut, errBefore: p.errBefore, errAfter: p.errAfter, nNotes: (p.notes || []).length, autoFix: p.autoFix || [], lowConf: (p.lowConf || []).length, skipWhy: p.skipWhy || null },
-            timing: { msBefore: tm.msBefore, msAfter: tm.msAfter, matched: tm.matched, total: tm.total } }, [y.buffer]);
+            timing: { msBefore: tm.msBefore, msAfter: tm.msAfter, matched: tm.matched, total: tm.total } };
+          { // v4.16 おぼえておく（全部で約 160MB まで。古いものから捨てる）
+            const keep = { tuned: t.tuned, tuneKey: t.tuneKey, plan: t.plan, timing: t.timing, shiftUsed: t.shiftUsed, hTarget: t.hTarget, ctxNotes: t.ctxNotes, isMain: t.isMain, onsOut: t.onsOut, harmQ: t.harmQ, aiStat: t.aiStat, aiGuarded: t.aiGuarded };
+            VC.set(vck, { msg: Object.assign({}, msg, { voc: Float32Array.from(y) }), st: keep, gen: st.vgen || 0, vocal: srcT.vocal, pitch: srcT.pitch, clean: srcT.vocalClean, key: st.key, grid: st.grid, bytes: y.length * 8 });
+            let tot = 0; for (const e of VC.values()) tot += e.bytes; for (const [k2, e] of VC) { if (tot <= ((typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 4) ? 60e6 : 160e6) || VC.size <= 1) break; VC.delete(k2); tot -= e.bytes; }
+          }
+          root.postMessage(msg, [y.buffer]);
         }
       } catch (e) {
         root.postMessage({ type: 'error', message: String(e && e.message || e) });
