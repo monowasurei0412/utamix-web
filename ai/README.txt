@@ -26,3 +26,11 @@ models/e5small_spm.model（sha256 cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca14
 models/nlu_examples.json
   操作ごとの例文 194 件（test/nlu/examples.json）を、開発時に test/nlu/build_nlu.py で数にしたもの（int8）。
 
+
+v4.20 AI音程検出（SwiftF0 を補正の音程に使う）
+  ・声を入れると、全部のモード（かんたん・詳細・AI MIX）で SwiftF0 を推論し、dsp.js の trackPitch(mono, prog, sw) に渡す。
+    見くらべ方は dsp.js の fuseF0（一致→いままで／1オクターブ差→高い方／見のがし→SwiftF0 で補う／大きく食いちがう→補正しない）。
+  ・推論は src/mlpitch.js（MLP）が専用ワーカーで行い、20 秒使わなければ解放する。同じ声の結果は使い回す（最大 12 本）。
+  ・読み込むのは swiftf0.onnx だけ（ノイズ除去・採譜・言葉のモデルは、それぞれの機能を使うときだけ）。
+  ・models/manifest.json: 同梱モデルの配布元・ライセンス・sha256。aiworker.js は読み込むたびに sha256 を確かめ、ちがえば使わない。
+  ・開発者が配布元から取り直すとき: python3 scripts/fetch_models.py（--check で確認だけ、--from で手元の zip / tar.gz から）。

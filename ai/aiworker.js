@@ -9,10 +9,21 @@ const A = AICORE, DF = A.DF, SESS = {}, MODELS = { swift: ['swiftf0'], dfn: ['df
 let TOK = null;
 let cancel = false;
 const post = (o, tr) => self.postMessage(o, tr || []);
+// v4.20 同梱モデルの確認: manifest.json の sha256 とくらべ、ちがえば使わない(壊れた・差しかえられたファイルで推論しない)。
+//  確かめる仕組み(crypto.subtle)が無い環境では、確かめずに使う(記録だけ残す)
+let MANI = null;
+async function verify(file, buf) {
+  if (!MANI) { try { MANI = await (await fetch('models/manifest.json')).json(); } catch (e) { MANI = { models: [] }; } }
+  const m = (MANI.models || []).find(x => x.file === file); if (!m) { post({ type: 'log', msg: 'verify ' + file + ' 一覧になし' }); return; }
+  if (!(self.crypto && crypto.subtle)) { post({ type: 'log', msg: 'verify ' + file + ' 確認できない環境' }); return; }
+  const h = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buf)), b => b.toString(16).padStart(2, '0')).join('');
+  if (h !== m.sha256) throw new Error('モデルのファイルが正しくありません（' + file + '）');
+}
 async function load(kind) {
   const out = [];
   for (const nm of MODELS[kind]) {
-    if (!SESS[nm]) { const t0 = performance.now(); const buf = await (await fetch('models/' + nm + '.onnx')).arrayBuffer();
+    if (!SESS[nm]) { const t0 = performance.now(), res = await fetch('models/' + nm + '.onnx'); if (!res.ok) throw new Error('モデルが見つかりません'); const buf = await res.arrayBuffer();
+      await verify(nm + '.onnx', buf);
       SESS[nm] = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }); post({ type: 'log', msg: 'load ' + nm + ' ' + Math.round(performance.now() - t0) + 'ms' }); }
     out.push(SESS[nm]);
   }
@@ -23,16 +34,8 @@ const yieldNow = () => new Promise(r => setTimeout(r, 0));
 
 // SwiftF0: 44.1kHz の声 → 16ms ごとの音程(Hz)・信頼度(0〜1)。Python 版(swift_f0/core.py の detect)と同じ区切り方
 async function swift(x, sr, id) {
-  const [s] = await load('swift'), y = A.resample(x, sr, 16000), HOP = 256, n = Math.max(1, Math.floor(y.length / HOP)), WIN = 1875, LEFT = 11, LA = 10;
-  const pitch = new Float32Array(n), conf = new Float32Array(n), fmin = T32(new Float32Array([46.875]), []), fmax = T32(new Float32Array([2093.75]), []);
-  for (let start = 0; start < n; start += WIN) {
-    if (cancel) throw new Error('cancel');
-    const end = Math.min(start + WIN, n), left = Math.max(0, start - LEFT), a = left * HOP, b = end < n ? Math.min(y.length, (end + LA) * HOP) : y.length, w = y.slice(a, b);
-    const r = await s.run({ audio: T32(w, [1, w.length]), fmin, fmax }), p = r.pitch.data, c = r.confidence.data;
-    for (let k = start; k < end; k++) { const j = k - left; if (j >= c.length) break; pitch[k] = p[j]; let pk = 0; for (let i = k * HOP; i < (k + 1) * HOP && i < y.length; i++) pk = Math.max(pk, Math.abs(y[i])); conf[k] = pk < 1e-3 ? 0 : c[j]; }
-    post({ type: 'prog', id, p: end / n });
-  }
-  return { pitch, conf, hopSec: HOP / 16000 };
+  const [s] = await load('swift'), fmin = T32(new Float32Array([46.875]), []), fmax = T32(new Float32Array([2093.75]), []);
+  return A.swiftF0(async w => { const r = await s.run({ audio: T32(w, [1, w.length]), fmin, fmax }); return { pitch: r.pitch.data, confidence: r.confidence.data }; }, x, sr, p => post({ type: 'prog', id, p }), () => cancel);
 }
 
 // Basic Pitch: 22.05kHz にして、2秒(43844サンプル)の窓を、前後15フレームずつ重ねて推論し、重なりを捨ててつなぐ(Python 版 basic_pitch/inference.py と同じ)
@@ -89,7 +92,7 @@ async function dfn(x, sr, limDb, id, Cq) {
 // 文 → 意味の数(384次元・長さ1)。E5 の決まりどおり先頭に "query: " を付け、単語ごとの出力を平均する
 async function embed(texts) {
   const [s] = await load('e5');
-  if (!TOK) { const t0 = performance.now(); TOK = new SpmTok(await (await fetch('models/e5small_spm.model')).arrayBuffer()); post({ type: 'log', msg: 'load e5 tokenizer ' + Math.round(performance.now() - t0) + 'ms' }); }
+  if (!TOK) { const t0 = performance.now(); const sb = await (await fetch('models/e5small_spm.model')).arrayBuffer(); await verify('e5small_spm.model', sb); TOK = new SpmTok(sb); post({ type: 'log', msg: 'load e5 tokenizer ' + Math.round(performance.now() - t0) + 'ms' }); }
   const D = 384, out = new Float32Array(texts.length * D), toks = [];
   for (let k = 0; k < texts.length; k++) {
     const ids = TOK.encode('query: ' + texts[k], 128), n = ids.length, I = new BigInt64Array(n), M = new BigInt64Array(n).fill(1n), Z = new BigInt64Array(n);

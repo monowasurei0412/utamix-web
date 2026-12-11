@@ -231,7 +231,7 @@
   // ---------- 音程解析 (YIN + Viterbi) ----------
   const SUBH = 0.5; let VQON = true; // v4.18 低音・ハスキー対策(古い作業ファイルではオフ = 以前と同じ解析)
   function setVQ(b) { VQON = !!b; } // v4.18: 65 → 42Hz（低い男性の声・ベース音域）。解析の窓 46ms に 2 周期ほど入る下限
-  function trackPitch(mono, progress) {
+  function trackPitch(mono, progress, sw) { // sw: v4.20 SwiftF0 の結果({pitch, conf, hopSec})。あれば音程を見くらべて決める(無ければ以前と同じ)
     const fs = SR / 2, hop = HOP / 2, W = 1024, N = 2048, K = 5;
     const F0MIN = VQON ? 42 : 65, tauMin = Math.floor(fs / 1000), tauMax = Math.ceil(fs / F0MIN); // v4.18 低い男性の声(65Hz より下・42Hz まで)も測る
     const PADF = W / 2 + 64;
@@ -360,9 +360,47 @@
     filt(lpx, lpc); filt(lpx, lpc);
     const amp = new Float32Array(Math.floor(lpx.length / 256));
     for (let i = 0; i < amp.length; i++) { let e = 0; for (let j = i * 256; j < i * 256 + 256; j++) e += lpx[j] * lpx[j]; amp[i] = Math.sqrt(e / 256); }
+    let fus = null;
+    if (sw && sw.conf && sw.conf.length) { fus = fuseF0({ f0 }, mlFrames(sw, nF)); for (let k = 0; k < nF; k++) { if (fus.src[k] === 2) { ap[k] = 0.15; comp[k] = 1; } f0[k] = fus.f0[k]; } } // 補った所: 周期性は「ふつう」として、下の声の状態の判定は実際の波形でやり直す
     const conf = pitchConf(xd, fs, hop, f0, ap, comp);
     const vq = VQON ? voiceClass(f0, ap, comp, conf, rms, gate, xd, fs, hop) : null;
-    return { f0, amp, ap, conf, hopSec: HOP_SEC, rough: vq && vq.cls, vq: vq && vq.sum, pc: vq && vq.pc };
+    return { f0, amp, ap, conf, hopSec: HOP_SEC, rough: vq && vq.cls, vq: vq && vq.sum, pc: vq && vq.pc, ml: fus ? fus.info : null, mlSrc: fus ? fus.src : null };
+  }
+  // v4.20 SwiftF0(学習済みモデル)の結果を、この解析のフレーム(11.6ms)にそろえる。音程は対数で、信頼度はそのまま直線でつなぐ
+  let ML_OFS = 0; function setMlOfs(v) { ML_OFS = v; } // 開発用: 時間のずれを調べる
+  function mlFrames(sw, nF) {
+    const pitch = new Float32Array(nF), conf = new Float32Array(nF), n = sw.conf.length, r = HOP_SEC / sw.hopSec;
+    for (let k = 0; k < nF; k++) { const tt = k * r + ML_OFS, j = Math.max(0, Math.min(n - 1, Math.floor(tt))), j2 = Math.min(n - 1, j + 1), w = Math.max(0, Math.min(1, tt - j)), a = sw.pitch[j], b = sw.pitch[j2];
+      conf[k] = sw.conf[j] * (1 - w) + sw.conf[j2] * w; pitch[k] = a > 0 && b > 0 ? Math.exp(Math.log(a) * (1 - w) + Math.log(b) * w) : (w < 0.5 ? a : b); }
+    return { pitch, conf };
+  }
+  // v4.20 音程の合わせ方: いままでの解析(YIN+ビタビ)と SwiftF0 を、フレームごとに見くらべて決める
+  //  ・ほぼ同じ(±70セント)      … いままでの値を使う(周期の位置と細かい揺れが PSOLA と合っているため)
+  //  ・ちょうど1オクターブちがう … 高い方を使う(合成した声の比較で、取り違えはどちらも「低い方」に出た:
+  //       女性の高い声はいままでの解析が下に、ガラガラ声(二重の周期)は SwiftF0 が下にまちがえる)
+  //  ・いままでの解析が「声なし」、SwiftF0 が自信あり(0.8以上)で4フレーム以上続く … SwiftF0 の値で補う(雑音で見のがした声)
+  //  ・半音2つ以上ちがい、オクターブでもない、両方とも自信あり … どちらとも決めず、補正しない(原音を守る)
+  //  ・SwiftF0 が「声なし」と言うだけでは消さない(低い・ガラガラの声でモデルが自信を下げることがあるため)
+  function fuseF0(tr, ml, opt) {
+    const o = Object.assign({ agree: 70, fillConf: 0.8, fillMin: 4, voConf: 0.5, maxHz: 2000 }, opt || {}), f = tr.f0, n = f.length, y = Float32Array.from(f), src = new Uint8Array(n); // 0 いままで / 1 オクターブ直し / 2 補った / 3 守った(補正なし)
+    const info = { agree: 0, octUp: 0, octDown: 0, fill: 0, fillSkip: 0, protect: 0, voiced: 0 }; if (!ml) return { f0: y, src, info }; const dn = new Uint8Array(n);
+    for (let k = 0; k < n; k++) { const a = f[k], p = ml.pitch[k], c = ml.conf[k];
+      if (!(a > 0)) continue; info.voiced++;
+      if (!(c >= o.voConf) || !(p > 0)) continue;
+      const d = 1200 * Math.log2(a / p); if (Math.abs(d) <= o.agree) { info.agree++; continue; }
+      const oc = Math.round(d / 1200);
+      if (oc !== 0 && Math.abs(d - 1200 * oc) <= 150) { if (oc < 0) { y[k] = a * Math.pow(2, -oc); src[k] = 1; info.octUp++; } else { info.octDown++; dn[k] = oc; } continue; } // いままでが低い → 上げる / SwiftF0 が低い → いままでのまま
+      if (Math.abs(d) > 200) src[k] = 4; } // 食いちがい(下でまとめて決める)
+    // 食いちがった所: SwiftF0 がまわりで 1 オクターブ低く読んでいる声(ガラガラ声)なら、モデルの方が苦手な声なので、いままでの値のまま。それ以外は補正しない(原音を守る)
+    const dnNear = (k, e) => { let c = 0; for (let i = Math.max(0, k - 30); i < Math.min(n, e + 30); i++) if (dn[i]) c++; return c >= 3; };
+    for (let k = 0; k < n; k++) if (src[k] === 4) { if (dnNear(k, k + 1)) { src[k] = 0; info.keep = (info.keep || 0) + 1; } else { y[k] = 0; src[k] = 3; info.protect++; } }
+    // 見のがした声を補う
+    for (let k = 0; k < n;) { if (f[k] > 0 || !(ml.conf[k] >= o.fillConf) || !(ml.pitch[k] > 0) || ml.pitch[k] > o.maxHz) { k++; continue; }
+      let e = k; while (e < n && !(f[e] > 0) && ml.conf[e] >= o.fillConf && ml.pitch[e] > 0) e++;
+      if (e - k >= o.fillMin) { // ただし、すぐ近く(±0.35秒)で SwiftF0 が1オクターブ低く読んでいた声(ガラガラ声・二重の周期)では補わない(合成した声で、補った所の4割ほどがはずれたため)
+        if (dnNear(k, e)) info.fillSkip += e - k; else for (let i = k; i < e; i++) { y[i] = ml.pitch[i]; src[i] = 2; info.fill++; } }
+      k = e; }
+    return { f0: y, src, info };
   }
   // v4.18 ハスキーボイス保護: 1フレーム(約10ms)ごとの声の状態
   //   0 安定 / 1 やや不規則 / 2 強い不規則 / 3 息の多い声 / 4 エッジボイス / 5 子音・無声 / 6 判別が難しい
@@ -2393,7 +2431,7 @@
     return { metal: [metal(raw, f0raw), metal(out, f0o)], buzz: [buzz(raw, f0raw), buzz(out, f0o)], jumps: [jumps(f0raw), jumps(f0o)], steps: [steps(raw), steps(out)], clip };
   }
 
-  const DSP = { setVQ, voiceClass, recordingCheck, qualityGuard, phraseLevel, voiceStability, pitchConf, harmonyPlan, vocalDynEq, deessMulti, declick, depop, tameResonance, lagByMelody, alignByHarmony, alignRef, alignToRef, pitchShiftMusic, breathCtl, SR, HOP, HOP_SEC, ENV_DT, NOTE_NAMES, FFT, biquad, filt, detectKey, keyName, trackPitch, planCorrection, psola, processVocal, reverb, loudness, limiter, mix,
+  const DSP = { setVQ, mlFrames, setMlOfs, fuseF0, voiceClass, recordingCheck, qualityGuard, phraseLevel, voiceStability, pitchConf, harmonyPlan, vocalDynEq, deessMulti, declick, depop, tameResonance, lagByMelody, alignByHarmony, alignRef, alignToRef, pitchShiftMusic, breathCtl, SR, HOP, HOP_SEC, ENV_DT, NOTE_NAMES, FFT, biquad, filt, detectKey, keyName, trackPitch, planCorrection, psola, processVocal, reverb, loudness, limiter, mix,
     onsetEnv, beatGrid, beatTimes, gridDelta, alignRef, spectralVoice, toOutFrames, vocalOnsets, autoOffset, planTiming, prepVocal, denoise, detectHum, toneProfile, harmNote, harmonyPlan, robotShift, vocalProfile, origAnalyze, harmFromNotes, mergeHarm, arrangeVoices, aiHarmonyPlan, noteChroma };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = DSP;
@@ -2446,11 +2484,11 @@
           const t = T(m.id);
           t.vocal = m.x; t.tuneKey = ''; st.vgen = (st.vgen || 0) + 1; t.vocalClean = null; t.mlConf = null; // v4.2: 声が変わったら、AIの結果は使わない(もう一度診断する)
           for (const id in st.tr) if (st.tr[id].src === m.id) st.tr[id].tuneKey = ''; st.vgen = (st.vgen || 0) + 1;
-          t.pitch = trackPitch(m.x, prog('歌声の音程を調べています', 0, 1)); t.pitch.stab = voiceStability(m.x, t.pitch.f0);
+          t.pitch = trackPitch(m.x, prog('歌声の音程を調べています', 0, 1), m.sw || null); // v4.20 m.sw: SwiftF0 の結果(無ければ以前と同じ) t.pitch.stab = voiceStability(m.x, t.pitch.f0);
           let v = 0; for (let i = 0; i < t.pitch.f0.length; i++) if (t.pitch.f0[i] > 0) v++;
           let rc = null; try { rc = recordingCheck(m.x, t.pitch.f0); } catch (e) { rc = null; }
           let f0lo = 0, f0med = 0; { const vv = []; for (let i = 0; i < t.pitch.f0.length; i++) if (t.pitch.f0[i] > 0 && (!t.pitch.rough || t.pitch.rough[i] < 4)) vv.push(t.pitch.f0[i]); if (vv.length > 50) { vv.sort((a, b) => a - b); f0lo = vv[Math.floor(vv.length * 0.03)]; f0med = vv[vv.length >> 1]; } } // v4.18 この声のいちばん低い音(3%点)
-          root.postMessage({ type: 'pitch', id: m.id, seq: m.seq, f0lo, f0med, vq: t.pitch.vq || null, voicedSec: v * HOP_SEC, lufsRaw: loudness(m.x), pv: pview(t), rec: rc });
+          root.postMessage({ type: 'pitch', id: m.id, seq: m.seq, f0lo, f0med, vq: t.pitch.vq || null, ml: t.pitch.ml || null, voicedSec: v * HOP_SEC, lufsRaw: loudness(m.x), pv: pview(t), rec: rc });
         } else if (m.cmd === 'notes') { // ノート編集画面用: 歌をノートに分けた結果
           const t = st.tr[m.id];
           if (t && t.pitch) {

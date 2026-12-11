@@ -131,6 +131,20 @@
     }
     const d = N - H; return y.subarray(d, d + n);
   };
-  const api = { Resampler, resample, FFTN, DF };
+  // v4.20 SwiftF0 の区切り方(Python 版 swift_f0/core.py の detect と同じ)。run(w) が {pitch, confidence} を返す(ONNX Runtime の推論)
+  //  44.1kHz などの声 → 16kHz にして、16ms ごとの音程(Hz)・有声の信頼度(0〜1)。ワーカーとテスト(node)で同じものを使う
+  async function swiftF0(run, x, sr, onProg, isCancel) {
+    const y = resample(x, sr, 16000), HOP = 256, n = Math.max(1, Math.floor(y.length / HOP)), WIN = 1875, LEFT = 11, LA = 10;
+    const pitch = new Float32Array(n), conf = new Float32Array(n);
+    for (let start = 0; start < n; start += WIN) {
+      if (isCancel && isCancel()) throw new Error('cancel');
+      const end = Math.min(start + WIN, n), left = Math.max(0, start - LEFT), a = left * HOP, b = end < n ? Math.min(y.length, (end + LA) * HOP) : y.length, w = y.slice(a, b);
+      const r = await run(w), p = r.pitch, c = r.confidence;
+      for (let k = start; k < end; k++) { const j = k - left; if (j >= c.length) break; pitch[k] = p[j]; let pk = 0; for (let i = k * HOP; i < (k + 1) * HOP && i < y.length; i++) pk = Math.max(pk, Math.abs(y[i])); conf[k] = pk < 1e-3 ? 0 : c[j]; }
+      if (onProg) onProg(end / n);
+    }
+    return { pitch, conf, hopSec: HOP / 16000 };
+  }
+  const api = { Resampler, resample, FFTN, DF, swiftF0 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AICORE = api;
 })(typeof self !== 'undefined' ? self : this);

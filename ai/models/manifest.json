@@ -1,0 +1,103 @@
+{
+ "about": "同梱している学習済みモデルの一覧。配布元・ライセンス・sha256。アプリは読み込むときに sha256 を確かめ、ちがえば使わない（いままでの方法で続ける）。開発者は scripts/fetch_models.py で配布元から取り直せる。",
+ "models": [
+  {
+   "file": "swiftf0.onnx",
+   "name": "SwiftF0",
+   "license": "MIT",
+   "licenseFile": "LICENSE_swiftf0.txt",
+   "home": "https://github.com/lars76/swift-f0",
+   "url": "https://github.com/lars76/swift-f0/archive/refs/heads/main.zip",
+   "member": "swift-f0-main/swift_f0/model.onnx",
+   "bytes": 135090,
+   "sha256": "6385e8c2ebc3872e82c9ff5946228de44cd3be77a750ea53698b7dbfe94b0a22",
+   "use": "歌声の音程と、声が出ているかの信頼度（v4.2 AI診断 / v4.20 AI音程検出）"
+  },
+  {
+   "file": "dfn3_enc.onnx",
+   "name": "DeepFilterNet3",
+   "license": "MIT (MIT/Apache-2.0 の選択)",
+   "licenseFile": "Licenses.txt",
+   "home": "https://github.com/Rikorose/DeepFilterNet",
+   "url": "https://github.com/Rikorose/DeepFilterNet/raw/main/models/DeepFilterNet3_onnx.tar.gz",
+   "member": "tmp/export/enc.onnx",
+   "bytes": 1954042,
+   "sha256": "7c5399d3da8a50ebef1c1a0ae421b33376aa5e45d0e92df16da7e83c9c131916",
+   "use": "ノイズ除去（AI MIX・選んだときだけ）"
+  },
+  {
+   "file": "dfn3_erb_dec.onnx",
+   "name": "DeepFilterNet3",
+   "license": "MIT (MIT/Apache-2.0 の選択)",
+   "licenseFile": "Licenses.txt",
+   "home": "https://github.com/Rikorose/DeepFilterNet",
+   "url": "https://github.com/Rikorose/DeepFilterNet/raw/main/models/DeepFilterNet3_onnx.tar.gz",
+   "member": "tmp/export/erb_dec.onnx",
+   "bytes": 3292397,
+   "sha256": "ab669a1d10afe20911728b33053a452071042317a90581092b325da7b2f9d895",
+   "use": "ノイズ除去"
+  },
+  {
+   "file": "dfn3_df_dec.onnx",
+   "name": "DeepFilterNet3",
+   "license": "MIT (MIT/Apache-2.0 の選択)",
+   "licenseFile": "Licenses.txt",
+   "home": "https://github.com/Rikorose/DeepFilterNet",
+   "url": "https://github.com/Rikorose/DeepFilterNet/raw/main/models/DeepFilterNet3_onnx.tar.gz",
+   "member": "tmp/export/df_dec.onnx",
+   "bytes": 3340803,
+   "sha256": "23114ce3b0f6464b763ee62f7bb8aab6b2a129a21eabd5bcfe59413db05f278a",
+   "use": "ノイズ除去"
+  },
+  {
+   "file": "basicpitch_nmp.onnx",
+   "name": "Basic Pitch",
+   "license": "Apache-2.0",
+   "licenseFile": "LICENSE_basicpitch.txt",
+   "home": "https://github.com/spotify/basic-pitch",
+   "url": "https://github.com/spotify/basic-pitch/archive/refs/heads/main.zip",
+   "member": "basic-pitch-main/basic_pitch/saved_models/icassp_2022/nmp.onnx",
+   "bytes": 230444,
+   "sha256": "2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec",
+   "use": "採譜（AI原曲再現MIX）"
+  },
+  {
+   "file": "e5small_q.onnx",
+   "name": "multilingual-e5-small (int8)",
+   "license": "MIT",
+   "licenseFile": "LICENSE_e5.txt",
+   "home": "https://huggingface.co/intfloat/multilingual-e5-small",
+   "url": "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx",
+   "member": "",
+   "bytes": 118308185,
+   "sha256": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+   "use": "言葉で直す（EXE のみ）"
+  },
+  {
+   "file": "e5small_spm.model",
+   "name": "multilingual-e5-small の単語分け",
+   "license": "MIT",
+   "licenseFile": "LICENSE_e5.txt",
+   "home": "https://huggingface.co/intfloat/multilingual-e5-small",
+   "url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/sentencepiece.bpe.model",
+   "member": "",
+   "bytes": 5069051,
+   "sha256": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+   "use": "言葉で直す（EXE のみ）"
+  }
+ ],
+ "notInstalled": [
+  {
+   "name": "FCPE",
+   "license": "MIT",
+   "home": "https://github.com/CNChTu/FCPE",
+   "why": "開発環境から配布元に接続できず、モデルを取得・検証できていない（未導入）"
+  },
+  {
+   "name": "SCNet",
+   "license": "未確認",
+   "home": "https://github.com/starrytong/SCNet",
+   "why": "原曲の音源分離。学習データ・重みの商用利用と再配布の条件を確認できていないため入れない"
+  }
+ ]
+}
