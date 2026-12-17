@@ -1,7 +1,7 @@
 // ===== v4.21 ボイスチェンジャー2.0 の音声処理（DSP）エンジン =====
 // リアルタイムのモニター(AudioWorklet: vfx-worklet.js)と、録音した声への書き出し(vfx-offline / node のテスト)で
 // 同じこのコードを、同じ 128 サンプルずつの処理で使う。→ モニターで聴いた音と書き出した音が同じになる
-// ・学習済みAIモデルは使っていない(すべて信号処理)。声を別人の声へ完全に変えるものではない
+// ・お手本の声の分析に任意で学習済みモデルの音程を参照。声の加工は信号処理
 // ・処理するのは、選んだエフェクトだけ(チェーンに入っていない処理は作らない・動かさない)
 // ・入力はモノラルの声、出力はステレオ
 (function (root) {
@@ -119,9 +119,25 @@
         const r = Math.round(T * 0.3); let bi = Math.round(next), bv = -1e9;
         for (let i = Math.round(next) - r; i <= Math.round(next) + r; i++) { const v = this.xl[i & this.M]; if (v > bv) { bv = v; bi = i; } }
         next = bi;
+        if (this.smoothVoice) {
+          // 山の頂点をサンプルの間まで推定。整数への丸めで倍音が揺れるのを防ぐ
+          const a = this.xl[(bi-1) & this.M], b = this.xl[(bi+1) & this.M], curv = 2*bv-a-b;
+          if (curv > 1e-10 && bv >= a && bv >= b) next += 0.5 * (b-a) / curv;
+        }
       }
       if (next <= this.lastEp) next = this.lastEp + 1;
       this.ep.push({ t: next, T: Math.max(16, Math.min(this.Tmax, next - this.lastEp > 4 * T ? T : (next - this.lastEp + T) / 2)), v: this.voiced, f0: this.f0 }); this.lastEp = next;
+      if (this.smoothVoice) {
+        const e = this.ep[this.ep.length-1];
+        e.strength = this.voiced ? clamp((0.44 - this.ap) / 0.25, 0, 1) : 0;
+        if (this.voiced) {
+          // 安定した母音では直近の山の間隔も使い、音程推定のわずかなずれを補う
+          const span = Math.max(2, Math.min(6, Math.round(this.sr * 0.014 / T)));
+          const prev = this.ep[this.ep.length-1-span];
+          const period = prev && prev.v ? (next-prev.t)/span : 0;
+          e.T = Math.abs(period/T - 1) < 0.012 ? period : T;
+        }
+      }
       if (this.ep.length > 256) this.ep.splice(0, 128);
     }
     nearest(t) { // 位置 t にいちばん近い山
@@ -147,8 +163,16 @@
         if (this.so - G >= base + len) break;
         const T = e.T, r = e.v ? ratioFn(this.so, e) : (uvRatio || 1);
         const nm = Math.min(1, f / clamp(r, 0.25, 4)) * (f < 1 ? Math.sqrt(f) : 1) * (e.v || uvGain == null ? 1 : uvGain); // 粒が重なるほど大きくなる分を戻す(高さを上げたとき・太くしたとき)
+        const offset = an.smoothVoice ? Math.round(this.so) - this.so : 0;
         for (let k = -G; k <= G; k++) {
-          const w = 0.5 + 0.5 * Math.cos(Math.PI * k / G), src = e.t + k * f, i = Math.floor(src), fr = src - i;
+          const w = 0.5 + 0.5 * Math.cos(Math.PI * (k + offset) / G), src = e.t + (k + offset) * f, i = Math.floor(src), fr = src - i;
+          if (an.smoothVoice) {
+            const a = an.at(i-1), b = an.at(i), c = an.at(i+1), d = an.at(i+2);
+            const v = b + 0.5*fr*((c-a) + fr*((2*a-5*b+4*c-d) + fr*(3*(b-c)+d-a)));
+            const pos = Math.round(this.so) + k;
+            if (pos >= base) this.acc[pos & this.M] += v * w * nm;
+            continue;
+          }
           const a = an.at(i), b = an.at(i + 1), v = (a + (b - a) * fr) * w * nm, o = Math.round(this.so) + k;
           if (o < base) continue; this.acc[o & this.M] += v;
         }
@@ -156,6 +180,188 @@
       }
       for (let i = 0; i < len; i++) { const j = (base + i) & this.M; out[i] = this.acc[j]; this.acc[j] = 0; }
     }
+  }
+
+  // 高さを保つ声色変換。位相と倍音の位置を残し、響きの山だけを移す。
+  // 4 枚の窓を重ねる。モニター中は作業用配列を使い回す。
+  class Timbre {
+    constructor(sr) {
+      const N = this.N = sr > 64000 ? 2048 : sr > 32000 ? 1024 : 512;
+      this.sr = sr; this.next = -3 * N / 4;
+      for (const k of ['re','im','win','cos','sin','sum','env','gain']) this[k] = new Float64Array(N);
+      this.acc = new Float32Array(4 * N);
+      for (let i = 0; i < N; i++) {
+        this.win[i] = Math.sin(Math.PI * i / N);
+        this.cos[i] = Math.cos(TAU * i / N); this.sin[i] = Math.sin(TAU * i / N);
+      }
+    }
+    fft(sign) {
+      const { N, re, im, cos, sin } = this;
+      for (let i = 1, j = 0; i < N; i++) {
+        let bit = N >> 1;
+        while (j & bit) { j ^= bit; bit >>= 1; }
+        j |= bit;
+        if (i < j) { const a = re[i], b = im[i]; re[i] = re[j]; im[i] = im[j]; re[j] = a; im[j] = b; }
+      }
+      for (let h = 1; h < N; h *= 2) for (let i = 0; i < N; i += 2 * h) {
+        for (let j = i, k = 0; j < i + h; j++, k += N / (2 * h)) {
+          const t = j + h, c = cos[k], s = sign * sin[k];
+          const a = re[t] * c - im[t] * s, b = re[t] * s + im[t] * c;
+          re[t] = re[j] - a; im[t] = im[j] - b; re[j] += a; im[j] += b;
+        }
+      }
+    }
+    // 200Hz ごとの響き。音量の違いは取り除く
+    shape(dst, pitch) {
+      const { N, re, im, sr, sum } = this;
+      for (let i = 0; i <= N / 2; i++) sum[i+1] = sum[i] + Math.sqrt(re[i] ** 2 + im[i] ** 2);
+      const r = Math.max(2, Math.round(clamp(0.65 * pitch, 130, 420) * N / sr));
+      let peak = -Infinity;
+      for (let i = 0; i < 40; i++) {
+        const k = Math.round((i + 1) * 200 * N / sr);
+        const a = Math.max(1, k - r), b = Math.min(N / 2 + 1, k + r + 1);
+        dst[i] = Math.log(Math.max(1e-7, (sum[b] - sum[a]) / (b - a)));
+        peak = Math.max(peak, dst[i]);
+      }
+      // 帯域の狭い録音の無音部分に平均が引きずられないよう、強い帯域を基準にする
+      for (let i = 0; i < 40; i++) dst[i] = Math.max(-5, dst[i] - peak);
+    }
+    match(ep) {
+      this.shape(this.current, ep.f0);
+      const { current, profile, delta, weights } = this;
+      let total = 0;
+      for (let j = 0; j < profile.length; j++) {
+        const w = Math.exp(-Math.min(60, distance(current, profile[j]) / 5));
+        weights[j] = w; total += w;
+      }
+      for (let i = 0; i < 40; i++) {
+        let target = 0;
+        for (let j = 0; j < profile.length; j++) target += weights[j] * profile[j][i];
+        if (this.target) this.target[i] += (target / total - this.target[i]) * (this.lastF ? 0.34 : 1);
+        const d = clamp(target / total - current[i], -1.65, 1.65);
+        delta[i] += (d - delta[i]) * 0.38;
+      }
+    }
+    /* お手本の帯域ごとの強さから一周期を作る。窓の中心で位相をつなぎ、元の歌の抑揚と音量を保つ。 */
+    rebuild(ep, fmt, power) {
+      const { N, sr, win, re, source, target } = this;
+      const f = ep.f0, step = f / sr;
+      if (!(f >= 40 && f <= 1100 && power > 1e-8 && ep.strength > 0)) { this.lastF = 0; return; }
+      this.phase = this.lastF ? (this.phase + (this.lastF + f) * N / (8 * sr)) % 1 : 0;
+      this.lastF = f;
+      const a = source.re, b = source.im;
+      a.fill(0); b.fill(0);
+      let sum = 0;
+      for (let h = 1; h <= 64 && h * f < Math.min(8000, sr * 0.45); h++) {
+        const pos = clamp(h * f / fmt / 200 - 1, 0, 38.999), k = Math.floor(pos);
+        const amp = Math.exp(target[k] + (target[k+1]-target[k])*(pos-k)) * Math.min(1,(8000-h*f)/1800);
+        const angle = -1.35 * h * Math.log(h);
+        a[h] = a[N-h] = amp * Math.cos(angle);
+        b[h] = amp * Math.sin(angle); b[N-h] = -b[h];
+        sum += amp*amp;
+      }
+      source.fft(1);
+      const mix = 0.78 * this.amount * ep.strength, gain = Math.sqrt(2 * power / Math.max(sum,1e-12));
+      for (let i = 0; i < N; i++) {
+        const t = N * (this.phase + (i - N/2)*step), j = Math.floor(t);
+        const v = a[j & (N-1)] * (1-t+j) + a[(j+1) & (N-1)] * (t-j);
+        re[i] = re[i]*(1-mix) + mix * gain * v * win[i];
+      }
+    }
+    frame(an, start, fmt) {
+      const { N, re, im, win, sum, env, gain, sr, acc } = this, H = N / 2, hz = sr / N;
+      const ep = an.nearest(start + H), voiced = ep && ep.v && (fmt !== 1 || this.profile);
+      if (an.smoothVoice && !voiced) {
+        this.prevGain.fill(1);
+        if (this.delta) this.delta.fill(0); this.lastF = 0;
+      }
+      for (let i = 0; i < N; i++) re[i] = start + i < 0 ? 0 : an.at(start + i) * win[i];
+      if (voiced) {
+        im.fill(0); this.fft(-1);
+        if (this.profile) this.match(ep);
+        // 振幅の移動平均を 2 回かけ、声の高さに応じて倍音の細かい山をならす
+        const radius = Math.max(2, Math.round(clamp(ep.f0 * 0.55, 100, 420) / hz));
+        for (let k = 0; k <= H; k++) env[k] = Math.sqrt(re[k] ** 2 + im[k] ** 2);
+        for (let pass = 0; pass < 2; pass++) {
+          for (let k = 0; k <= H; k++) sum[k + 1] = sum[k] + env[k];
+          for (let k = 0; k <= H; k++) {
+            const a = Math.max(0, k - radius), b = Math.min(H + 1, k + radius + 1);
+            env[k] = (sum[b] - sum[a]) / (b - a);
+          }
+        }
+        let before = 0, after = 0;
+        // 保持音はゆっくり追い、子音・息に移るときは素早く元に戻す
+        const follow = an.smoothVoice ? 1 - Math.exp(-N / (4 * sr * 0.019)) : 1;
+        for (let k = 1; k < H; k++) {
+          const src = Math.min(H - 1, k / fmt), j = Math.floor(src);
+          const target = env[j] + (env[j + 1] - env[j]) * (src - j);
+          const weight = clamp((k * hz - 120) / 250, 0, 1) * clamp((8500 - k * hz) / 3000, 0, 1);
+          let ratio = (target + 0.001) / (env[k] + 0.001);
+          if (this.profile) {
+            const pos = clamp(src * hz / 200 - 1, 0, 38.999), lo = Math.floor(pos);
+            ratio *= Math.exp(this.amount * (this.delta[lo] + (this.delta[lo+1] - this.delta[lo]) * (pos - lo)));
+          }
+          let g = 1 + weight * (clamp(ratio, 0.2, 5) - 1);
+          if (an.smoothVoice) {
+            const prev = this.prevGain[k];
+            const targetGain = 1 + ep.strength * (clamp(g, 0.28, 3.6) - 1);
+            g = this.prevGain[k] = prev + (targetGain-prev) * (ep.strength < 0.5 ? 0.68 : follow);
+          }
+          gain[k] = g;
+          const power = re[k] ** 2 + im[k] ** 2; before += power; after += power * g * g;
+        }
+        const norm = clamp(Math.sqrt((before + 1e-8) / (after + 1e-8)), 0.55, 1.8);
+        for (let k = 1; k < H; k++) {
+          const g = gain[k] * norm; re[k] *= g; im[k] *= g; re[N-k] *= g; im[N-k] *= g;
+        }
+        this.fft(1);
+        if (this.source && this.amount > 0) this.rebuild(ep, fmt, before);
+      }
+      const scale = voiced ? 0.5 / N : 0.5;
+      for (let i = 0; i < N; i++) acc[(start + i) & (acc.length - 1)] += re[i] * win[i] * scale;
+    }
+    render(an, base, n, out, fmt) {
+      const acc = this.acc;
+      while (this.next < base + n) { this.frame(an, this.next, fmt); this.next += this.N / 4; }
+      for (let i = 0; i < n; i++) { const j = (base + i) & (acc.length - 1); out[i] = acc[j]; acc[j] = 0; }
+    }
+  }
+
+  function distance(a, b) {
+    let d = 0;
+    for (let i = 0; i < 40; i++) d += (a[i] - b[i]) ** 2 * (i < 16 ? 1 : 0.25);
+    return d;
+  }
+  // お手本を母音などの響きで分類する。残すのは各組の平均だけで、言葉の順序や波形は含まない
+  function learnTone(x, sr, guide) {
+    const t = new Timbre(sr), frames = [], an = guide ? null : new Analyzer(sr, 55, 1100);
+    const step = Math.round(sr * 0.016);
+    let peak = 0;
+    for (let i = 0; i < x.length; i++) peak = Math.max(peak, Math.abs(x[i]));
+    for (let pos = t.N; pos <= x.length; pos += step) {
+      const k = guide ? Math.floor((pos - t.N / 2) / (sr * guide.hopSec)) : 0;
+      if (an) while (an.n < pos) an.push(x[an.n]);
+      const pitch = guide ? guide.pitch[k] : an.f0;
+      if (!(pitch >= 50 && pitch <= 1100) || (guide && !(guide.conf[k] > 0.65))) continue;
+      let power = 0;
+      for (let i = 0; i < t.N; i++) { const s = x[pos - t.N + i]; power += s * s; t.re[i] = s * t.win[i]; }
+      if (power < t.N * Math.max(1e-8, peak * peak * 0.0004)) continue;
+      t.im.fill(0); t.fft(-1);
+      const v = new Float64Array(40); t.shape(v, pitch); frames.push(v);
+    }
+    if (frames.length < 32) return null;
+    const centers = Array.from({ length: 8 }, (_, j) => Array.from(frames[Math.floor((j + 0.5) * frames.length / 8)]));
+    for (let pass = 0; pass < 10; pass++) {
+      const sums = centers.map(() => new Float64Array(40)), count = new Uint32Array(8);
+      for (const v of frames) {
+        let best = Infinity, index = 0;
+        for (let j = 0; j < 8; j++) { const d = distance(v, centers[j]); if (d < best) { best = d; index = j; } }
+        count[index]++;
+        for (let i = 0; i < 40; i++) sums[index][i] += v[i];
+      }
+      for (let j = 0; j < 8; j++) if (count[j]) for (let i = 0; i < 40; i++) centers[j][i] = sums[j][i] / count[j];
+    }
+    return centers.map(c => c.map(v => Math.round(v * 1000) / 1000));
   }
 
   // ---------- エフェクト(モジュール) ----------
@@ -166,12 +372,22 @@
   // 音程補正・高さ・声の太さ・オクターブ・ロボット(平らに)
   def('tune', {
     label: '音程（補正・高さ・声の太さ）', pitch: true,
-    live: ['mode', 'key', 'scale', 'mask', 'amount', 'speed', 'humanize', 'vibrato', 'glide', 'shift', 'formant', 'fmtFollow', 'robotNote'],
+    live: ['mode', 'key', 'scale', 'mask', 'amount', 'speed', 'humanize', 'vibrato', 'glide', 'shift', 'formant', 'fmtFollow', 'robotNote', 'blend'],
     params: { mode: 'snap', key: -1, scale: 'major', mask: 4095, amount: 1, speed: 0, humanize: 0, vibrato: 0, glide: 0, shift: 0, formant: 0, fmtFollow: 0, robotNote: -1, quality: 'balance' },
     make(sr, p) {
       const fmin = p.quality === 'low' ? 100 : p.quality === 'high' ? 55 : 65; // 低遅延優先: 100Hz より低い声は調べない(遅れが約 3 割へる)
       const an = new Analyzer(sr, fmin, 1100), f = Math.pow(2, (p.formant || 0) / 12) * (p.fmtFollow ? Math.pow(2, (p.shift || 0) / 12 * p.fmtFollow) : 1), lat = Math.ceil(an.Tmax * (1.7 + 1 / Math.min(1, clamp(f, 0.5, 2)))) + 128, ps = new Psola(an, lat); // 遅れ: 音程を調べる分 + 粒の長さの分
       const st = { an, ps, lat, cur: 0, slow: 0, held: -1, out: new Float32Array(128), lastSnap: -1, snapAge: 0, voicedPrev: false, lastSo: 0, lastF: 0, lastV: null };
+      an.smoothVoice = !!p.smoothVoice;
+      if (p.envelope) {
+        const t = st.tone = new Timbre(sr); st.lat = st.ps.lat = Math.max(st.lat, t.N);
+        if (an.smoothVoice) t.prevGain = new Float64Array(t.N / 2).fill(1);
+        st.toneOut = new Float32Array(128); st.toneMix = p.shift ? 0 : 1;
+        if (Array.isArray(p.profile) && p.profile.length === 8 && p.profile.every(a => Array.isArray(a) && a.length === 40 && a.every(v => Number.isFinite(v) && Math.abs(v) < 40))) {
+          if (p.rebuild && an.smoothVoice) { t.target = new Float64Array(40); t.source = new Timbre(sr); }
+          t.profile = p.profile; t.current = new Float64Array(40); t.delta = new Float64Array(40); t.weights = new Float64Array(8);
+        }
+      }
       return st;
     },
     latency: st => st.lat,
@@ -180,6 +396,10 @@
       for (let i = 0; i < n; i++) an.push((L[i] + R[i]) * 0.5);
       const set = scaleSet(p.key < 0 ? (ctx.key != null ? ctx.key : 0) : p.key, p.key < 0 && ctx.scale ? ctx.scale : p.scale, p.mask), shift = p.shift || 0;
       const fmt = Math.pow(2, (p.formant || 0) / 12) * (p.fmtFollow ? Math.pow(2, shift / 12 * p.fmtFollow) : 1);
+      if (st.tone) {
+        st.tone.amount = clamp(p.blend == null ? 1 : p.blend, 0, 1);
+        st.tone.render(an, an.n - n - st.lat, n, st.toneOut, clamp(fmt, 0.5, 2));
+      }
       // 粒(1 周期)ごとに、その周期の高さから目標を決めて、なめらかに追いかける(出力の時間と高さがずれない)
       const ctl = (so, e) => {
         const dt = st.lastSo ? Math.max(0, (so - st.lastSo) / sr) : 0; st.lastSo = so;
@@ -203,6 +423,24 @@
         return Math.pow(2, st.cur / 12);
       };
       st.ps.render(an.n - n, n, out, ctl, fmt, 1); // 声の無い所(子音)は高さを変えない → 子音がつぶれない
+      if (p.clearSpeech) {
+        const base = an.n - n - st.lat, rate = 1 / (0.006 * sr);
+        let wet = st.voicing || 0;
+        for (let i = 0; i < n; i++) {
+          const ep = an.nearest(base + i);
+          wet = clamp(wet + (ep && ep.v ? rate : -rate), 0, 1);
+          out[i] = out[i] * wet + an.at(base + i) * (1 - wet);
+        }
+        st.voicing = wet;
+      }
+      // 高さのつまみがゼロをまたいでも、解析や出力の時刻をリセットしない
+      if (st.tone) {
+        const step = (shift ? -1 : 1) / (sr * 0.012);
+        for (let i = 0; i < n; i++) {
+          st.toneMix = clamp(st.toneMix + step, 0, 1);
+          out[i] += (st.toneOut[i] - out[i]) * st.toneMix;
+        }
+      }
       if (st.lastV != null && an.n - n - st.ps.lat - st.lastV > sr * 0.03) { st.voicedPrev = false; ctx.voiced = false; ctx.f0 = 0; } else if (st.lastF) { ctx.voiced = true; ctx.f0 = st.lastF; }
       for (let i = 0; i < n; i++) { L[i] = out[i]; R[i] = out[i]; }
       ctx.pitchSt = st.cur;
@@ -422,7 +660,7 @@
   const T = (o) => ({ type: 'tune', p: o }), E = (o) => ({ type: 'eq', p: o }), C = (o) => ({ type: 'comp', p: o || {} }), F = (type, o, wet) => ({ type, p: o || {}, wet });
   const PRESETS = [
     // ナチュラル(声質に近づける・DSP)
-    { id: 'natFemale', no: 1, cat: 'natural', name: 'Natural Female', ja: 'ナチュラル女性', kind: 'timbre', desc: '声の太さ(フォルマント)を少し細くして、高音系の声質に近づけます。高さは変えません（男性の声なら「高さ +12」で1オクターブ上にすると近づきます）。', fx: [T({ mode: 'shift', formant: 3 }), E({ low: -2, lowF: 200, pres: 1.5, air: 2 })] },
+    { id: 'natFemale', no: 1, cat: 'natural', name: 'Natural Female', ja: 'ナチュラル女性', kind: 'timbre', desc: '声の響きを少し細く、明るくします。歌の高さはそのままです。機械っぽく聞こえたら、変換強度を下げてみてください。', fx: [T({ mode: 'shift', formant: 3 }), E({ low: -2, lowF: 200, pres: 1.5, air: 2 })] },
     { id: 'softFemale', no: 2, cat: 'natural', name: 'Soft Female', ja: 'やわらか女性', kind: 'timbre', desc: '細めの声質に、耳に痛い帯域をおさえて、やわらかく落ち着いた声に。', fx: [T({ mode: 'shift', formant: 2.5 }), E({ low: -1.5, soft: 3.5, air: 1 }), C({ thresh: -26, ratio: 2.5, attack: 12, release: 160 })] },
     { id: 'cute', no: 3, cat: 'natural', name: 'Cute Voice', ja: 'かわいい声', kind: 'timbre', desc: '声の響きを小さく・明るくして、かわいらしい声質に。', fx: [T({ mode: 'shift', formant: 4.2 }), E({ low: -3, lowF: 220, pres: 3, presF: 3000, air: 3 })] },
     { id: 'anime', no: 4, cat: 'natural', name: 'Anime Voice', ja: 'アニメ声', kind: 'timbre', desc: 'さらに細く、鼻にかかった明るさ(1.5kHz)と抜けを強めた、アニメ的な声質の表現。', fx: [T({ mode: 'shift', formant: 5.2 }), E({ low: -3.5, mid: 2.5, midF: 1500, midQ: 1.2, pres: 4, air: 2 }), C({ thresh: -24, ratio: 3 })] },
@@ -566,6 +804,6 @@
     for (let i = 0; i < n; i += 128) { for (let k = 0; k < 128; k++) { ph += 180 / sr; const s = (ph % 1) * 2 - 1; x[k] = 0.2 * s + 0.01 * (r() - 0.5); } e.process(x, L, R, 128); }
     return (now() - t0) / 1000 / sec;
   }
-  root.VFXC = { SCALES, NOTE, MODS, PRESETS, CATS, ORDER, presetSpec, combine, Engine, Chain, processBuffer, benchmark, scaleSet, snapMidi, scaleStep, midiOf, hzOf, Analyzer };
+  root.VFXC = { SCALES, NOTE, MODS, PRESETS, CATS, ORDER, presetSpec, combine, Engine, Chain, processBuffer, benchmark, scaleSet, snapMidi, scaleStep, midiOf, hzOf, Analyzer, learnTone };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.VFXC;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

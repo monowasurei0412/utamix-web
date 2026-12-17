@@ -1,5 +1,5 @@
 AI MIX で使う部品（v4.2）。すべてローカルで動き、ネットには接続しない。
-AI MIX で「AI診断」を押したときにだけ読み込む（かんたん・詳細モードでは読み込まない）。
+音程検出はかんたん・詳細モードやボイスチェンジャーのお手本の分析にも使用。必要なモデルを機能ごとに読み込む。
 
 ort.wasm.min.js / ort-wasm-simd-threaded.mjs / ort-wasm-simd-threaded.wasm
   ONNX Runtime Web 1.31.1（npm: onnxruntime-web, MIT License）。CPU（WebAssembly・SIMD）で1スレッド。

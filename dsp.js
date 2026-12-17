@@ -1132,7 +1132,10 @@
     const SEG = 10 * SR, W = 3 * SR, pts = [];
     for (let c = SEG / 2; c + W < im.length; c += SEG) { let best = -1e30, bl = 0, e0 = 0;
       for (let d = -96; d <= 96; d += 2) { let sm = 0, e = 0; for (let i = c; i < c + W; i += 3) { const j = i - (lag0 + d); if (j < 0 || j >= om.length) continue; sm += om[j] * im[i]; e += om[j] * om[j]; } const v = e > 0 ? sm / Math.sqrt(e) : -1e30; if (v > best) { best = v; bl = d; } }
-      for (let d = bl - 2; d <= bl + 2; d++) { let sm = 0, e = 0; for (let i = c; i < c + W; i += 3) { const j = i - (lag0 + d); if (j < 0 || j >= om.length) continue; sm += om[j] * im[i]; e += om[j] * om[j]; } const v = e > 0 ? sm / Math.sqrt(e) : -1e30; if (v >= best) { best = v; bl = d; } }
+      /* 無音の同点で探索の上限が動かないようにする。 */
+      if (best === -1e30) continue;
+      const center = bl;
+      for (let d = center - 2; d <= center + 2; d++) { let sm = 0, e = 0; for (let i = c; i < c + W; i += 3) { const j = i - (lag0 + d); if (j < 0 || j >= om.length) continue; sm += om[j] * im[i]; e += om[j] * om[j]; } const v = e > 0 ? sm / Math.sqrt(e) : -1e30; if (v > best) { best = v; bl = d; } }
       for (const f of [-0.5, 0.5]) void f; pts.push([c + W / 2, lag0 + bl]); void e0; }
     if (pts.length < 3) return null;
     const mx = pts.reduce((a, p) => a + p[0], 0) / pts.length, my = pts.reduce((a, p) => a + p[1], 0) / pts.length; let sxy = 0, sxx = 0; for (const [x, y] of pts) { sxy += (x - mx) * (y - my); sxx += (x - mx) ** 2; }
@@ -1163,7 +1166,10 @@
     let sl = sub(oL, iL), sr = sub(oR, iR), how = 'time', ratio = al.ratio, drift = null;
     // v4.7: 時間のずれ・周波数特性のちがいも合わせた引き算を試し、低音がよく消えた方を使う
     try { const rTime = (() => { const y0 = new Float32Array(N), r0 = new Float32Array(N); for (let i = 0; i < N; i++) { const j = i - lag; y0[i] = j >= 0 && j < n ? 0.5 * (oL[j] + oR[j]) : 0; r0[i] = 0.5 * (sl.y[i] + sr.y[i]); } return lowRatio(y0, r0); })();
-      let rs = 1, xL = null, xR = null; if (rTime > 0.02) { drift = driftLags(om, C.instMono, lag); const yL = shiftDrift(oL, N, lag, drift), yR = shiftDrift(oR, N, lag, drift); xL = specSub(yL, iL); xR = specSub(yR, iR); rs = lowRatio(Float32Array.from(yL, (v, i) => 0.5 * (v + yR[i])), Float32Array.from(xL.r, (v, i) => 0.5 * (v + xR.r[i]))); } // 引き算がほぼ完全なら追加の処理はしない
+      let rs = 1, xL = null, xR = null; if (rTime > 0.02) { P(0.16); drift = driftLags(om, C.instMono, lag); const yL = shiftDrift(oL, N, lag, drift), yR = shiftDrift(oR, N, lag, drift); P(0.17); xL = specSub(yL, iL); P(0.20); xR = specSub(yR, iR); P(0.23);
+        /* 使い終わった作業領域を左右の平均に使う。 */
+        for (let i = 0; i < N; i++) { yL[i] = 0.5 * (yL[i] + yR[i]); yR[i] = 0.5 * (xL.r[i] + xR.r[i]); }
+        rs = lowRatio(yL, yR); } // 引き算がほぼ完全なら追加の処理はしない
       if (xL && rs < rTime * 0.8) { sl = { y: xL.r }; sr = { y: xR.r }; how = 'spec'; ratio = rs; } else ratio = rTime;
     } catch (e) { void e; }
     const M = new Float32Array(N), Sd = new Float32Array(N); for (let i = 0; i < N; i++) { M[i] = 0.5 * (sl.y[i] + sr.y[i]); Sd[i] = 0.5 * (sl.y[i] - sr.y[i]); }
@@ -2676,6 +2682,7 @@
           root.postMessage(msg, [y.buffer]);
         }
       } catch (e) {
+        if (m.cmd === 'orig' || m.cmd === 'origBP') { root.postMessage({ type:'orig', reqId:m.reqId, err:String(e && e.message || e) }); return; }
         root.postMessage({ type: 'error', message: String(e && e.message || e) });
       }
     };
