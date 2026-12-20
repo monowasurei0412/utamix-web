@@ -1285,7 +1285,7 @@
   }
 
   // ---------- ピッチシフト (PSOLA) ----------
-  function psola(x, f0, shift, progress, warp, formant, guard) { // guard(v4.0): ピッチマークの検証(となりの周期と似ていない所は音程を動かさない)と、声の出だしのマークを波の山に合わせる
+  function psola(x, f0, shift, progress, warp, formant, guard, smoothJoin) { // guard(v4.0): ピッチマークの検証(となりの周期と似ていない所は音程を動かさない)と、声の出だしのマークを波の山に合わせる
     const fm = formant > 0 ? formant : 1;
     const n = x.length, nF = f0.length;
     const out = new Float32Array(n), wsum = new Float32Array(n), alOut = new Float32Array(Math.ceil(n / HOP) + 2).fill(0);
@@ -1362,7 +1362,11 @@
         const u = i - ts, w = 0.5 + 0.5 * Math.cos(k * u);
         const sp = a + u * al;
         let val;
-        if (sp < 1 || sp >= n - 2) val = (sp >= 0 && sp < n) ? x[Math.min(n - 1, Math.round(sp))] : 0;
+        if (smoothJoin && (sp < 1 || sp >= n - 2)) {
+          /* 切り出した波が録音の端を越えたときも、直前の値から約4msで消す。 */
+          const q = Math.max(0, Math.min(n - 1, sp)), j = Math.floor(q);
+          val = (x[j] + (q-j) * (x[Math.min(n-1,j+1)]-x[j])) * Math.max(0,1-Math.abs(sp-q)/(SR*0.004));
+        } else if (sp < 1 || sp >= n - 2) val = (sp >= 0 && sp < n) ? x[Math.min(n - 1, Math.round(sp))] : 0;
         else {
           const j = Math.floor(sp), fr = sp - j;
           if (fr === 0) val = x[j];
@@ -1381,7 +1385,23 @@
       ts = Math.max(ts + 8, nx);
       if (progress && (++cnt & 4095) === 0) progress(ts / n);
     }
-    for (let i = 0; i < n; i++) out[i] = wsum[i] > 1e-4 ? out[i] / wsum[i] : x[i];
+    /* 低音から息に移るときなど、窓が届かない箇所だけ元の音に滑らかにつなぐ。 */
+    let segment = 0;
+    for (let i = 0; i < n; i++) {
+      const w = wsum[i];
+      if (!smoothJoin || w >= 0.20) { out[i] = w > 1e-4 ? out[i] / w : x[i]; continue; }
+      let dry = x[i];
+      if (warp) {
+        const sec = i / SR;
+        while (segment + 2 < wo.length && sec >= wo[segment + 1]) segment++;
+        const frac = (sec - wo[segment]) / (wo[segment + 1] - wo[segment]);
+        const pos = Math.max(0, Math.min(n - 1, SR * (wi[segment] + frac * (wi[segment + 1] - wi[segment]))));
+        const j = Math.floor(pos);
+        dry = x[j] + (pos - j) * (x[Math.min(j+1,n-1)] - x[j]);
+      }
+      const u = w * 5, mix = u * u * (3 - 2 * u);
+      out[i] = dry * (1 - mix) + out[i] * (5 * u * (3 - 2 * u));
+    }
     let last = 1; for (let j = 0; j < alOut.length; j++) { if (alOut[j]) last = alOut[j]; else alOut[j] = last; }
     out._al = alOut;
     return out;
@@ -2582,7 +2602,7 @@
             let h = 0; const ad = v2 => { h = (Math.imul(h, 31) + Math.round(v2 * 100)) | 0; };
             for (const nt of x.ctxNotes) { ad(nt.n); ad(nt.t0); ad(nt.t1); } if (x.onsOut) for (const q of x.onsOut) ad(q);
             return x.ctxNotes.length + ':' + h; }).join(',');
-          const tk = [o.aiClean && srcT.vocalClean ? 'aic' + srcT.cleanVer : '', o.aiGuard && srcT.mlConf ? 'aig' + srcT.mlVer : '', m.src, o.strength, ctxSig, JSON.stringify(o.harmSet || []), o.kind, o.mode, o.tonic, o.rhythm, o.offsetSec, o.harm, v.pitchSt, v.formant, v.robot, v.kero, v.vib, v.whisper, v.vocoder, JSON.stringify(o.edits || []), JSON.stringify(o.noteDt || []), JSON.stringify(o.cuts || []), JSON.stringify(o.joins || []), JSON.stringify(o.pen || null), o.useRef && st.ref ? st.refVer : 0, o.hForm ? 1 : 0, o.hTake ? 1 : 0, o.pitchMode || '', o.suit === false ? 0 : 1, o.markGuard === false ? 0 : 1, o.drift || 0, o.speed, o.natural || 0, o.natFl, o.deadzone || 0, o.ambW || 0, o.shortW || 0, o.splitTh, o.autoNotes || 0, o.refShift || 0, JSON.stringify(o.ai || null), JSON.stringify(o.vpSoft || null)].join('|');
+          const tk = [o.aiClean && srcT.vocalClean ? 'aic' + srcT.cleanVer : '', o.aiGuard && srcT.mlConf ? 'aig' + srcT.mlVer : '', m.src, o.strength, ctxSig, JSON.stringify(o.harmSet || []), o.kind, o.mode, o.tonic, o.rhythm, o.offsetSec, o.harm, v.pitchSt, v.formant, v.robot, v.kero, v.vib, v.whisper, v.vocoder, JSON.stringify(o.edits || []), JSON.stringify(o.noteDt || []), JSON.stringify(o.cuts || []), JSON.stringify(o.joins || []), JSON.stringify(o.pen || null), o.useRef && st.ref ? st.refVer : 0, o.hForm ? 1 : 0, o.hTake ? 1 : 0, o.pitchMode || '', o.suit === false ? 0 : 1, o.markGuard === false ? 0 : 1, o.smoothJoin ? 1 : 0, o.drift || 0, o.speed, o.natural || 0, o.natFl, o.deadzone || 0, o.ambW || 0, o.shortW || 0, o.splitTh, o.autoNotes || 0, o.refShift || 0, JSON.stringify(o.ai || null), JSON.stringify(o.vpSoft || null)].join('|');
           // v4.16 前に作った声をおぼえておく: ボイスチェンジを前に試したものへ戻すときは、作り直さずにすぐ返す
           const pk = JSON.stringify([o.denoise, o.gate, o.deess, o.reso || 0, o.dyneq || 0, o.phrase || 0, o.breath || 0]);
           const VC = st.vcache || (st.vcache = new Map()), vck = m.id + '@' + tk + '#' + pk, hit = VC.get(vck);
@@ -2618,7 +2638,7 @@
             if (v.pitchSt) { shift = Float32Array.from(shift); for (let k = 0; k < shift.length; k++) if (f0[k] > 0) shift[k] += v.pitchSt; }
             if (v.vib) { shift = Float32Array.from(shift); for (let k = 0; k < shift.length; k++) if (f0[k] > 0) shift[k] += v.vib * Math.sin(2 * Math.PI * 6 * k * HOP_SEC); }
             if (v.pitchSt || v.vib) t.shiftUsed = shift;
-            let y = need ? psola(vIn, f0, shift, prog('音程とリズムを補正しています', 0, spec ? 0.45 : 0.8), t.timing.warp, fm, o.markGuard !== false && !v.kero && !v.pitchSt && !spec) : vIn;
+            let y = need ? psola(vIn, f0, shift, prog('音程とリズムを補正しています', 0, spec ? 0.45 : 0.8), t.timing.warp, fm, o.markGuard !== false && !v.kero && !v.pitchSt && !spec, o.smoothJoin) : vIn;
             // 声の太さはPSOLAで変える。音程を大きく下げたときに足りなかった分(al < fm)だけ、あとでスペクトルで補う
             const al = y._al;
             let lowered = false; if (al) for (let j = 0; j < al.length; j++) if (al[j] < fm - 0.01) { lowered = true; break; }
